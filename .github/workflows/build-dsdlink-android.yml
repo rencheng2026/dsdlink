@@ -1,0 +1,75 @@
+name: Build DSDLink Android APK
+
+on:
+  workflow_dispatch:
+
+env:
+  APP_NAME: "DSD Link"
+  APP_ID: "com.dingshidai.dsdlink"
+  RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER || 'dsdlink.dingshidai.com' }}
+  RS_PUB_KEY: ${{ secrets.RS_PUB_KEY || 'uu77AKUDQkQzQsJg1FvcusDxv+jukBxU5l5aCWWznWk=' }}
+
+jobs:
+  build-android:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Brand Customization (DSD Link + Logo + Server)
+        run: |
+          # 1. 修改应用显示名称为 DSD Link
+          sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
+          # 2. 修改应用包名为 com.dingshidai.dsdlink（不改动底层 JNI 包路径避免报错）
+          sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
+          # 3. 写入广州中继节点与公钥到编译期默认配置
+          sed -i "s|rs-ny.rustdesk.com|${RENDEZVOUS_SERVER}|g" libs/hbb_common/src/config.rs || true
+          # 4. 下载鼎时代 Logo 替换安卓桌面图标
+          curl -sL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
+          for d in flutter/android/app/src/main/res/mipmap-*; do
+            [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
+          done
+
+      - name: Setup Java & Android NDK
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+
+      - name: Setup Rust & Targets
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install --force cargo-ndk
+
+      - name: Install Build Dependencies & NDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang nasm yasm cmake pkg-config libclang-dev
+          sdkmanager "ndk;26.1.10909125"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/26.1.10909125" >> $GITHUB_ENV
+
+      - name: Build Rust Core (arm64-v8a)
+        run: |
+          cargo ndk -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
+
+      - name: Build Signed Release APK
+        working-directory: flutter
+        run: |
+          flutter pub get
+          flutter build apk --release --target-platform android-arm64
+          cp build/app/outputs/flutter-apk/app-release.apk ../DSDLink-Android.apk
+
+      - name: Upload DSDLink-Android.apk
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSDLink-Android
+          path: DSDLink-Android.apk

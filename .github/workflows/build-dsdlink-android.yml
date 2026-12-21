@@ -50,16 +50,47 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install --force cargo-ndk
 
+      - name: Cache Cargo & Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-dsdlink-${{ hashFiles('Cargo.lock', 'flutter/pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-dsdlink-
+
       - name: Install Build Dependencies & NDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y clang nasm yasm cmake pkg-config libclang-dev
+          sudo apt-get install -y clang nasm yasm cmake pkg-config libclang-dev ninja-build autoconf automake libtool curl zip unzip tar
           SDKMGR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager 2>/dev/null | head -n 1)
           yes | "$SDKMGR" --licenses || true
           "$SDKMGR" "ndk;26.1.10909125"
-          echo "ANDROID_NDK_HOME=${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/26.1.10909125" >> $GITHUB_ENV
+          NDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/26.1.10909125"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> $GITHUB_ENV
+          echo "ANDROID_NDK_LATEST_VERSION=26.1.10909125" >> $GITHUB_ENV
+
+      - name: Setup vcpkg
+        run: |
+          git clone --depth=1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
+          echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
+          "$RUNNER_TEMP/vcpkg/vcpkg" install libyuv:arm64-android || true
 
       - name: Build Rust Core (arm64-v8a)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_NDK_ROOT }}
+          VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
+          VCPKG_INSTALLATION_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
+          VCPKG_DEFAULT_TRIPLET: arm64-android
         run: |
           cargo ndk -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
 

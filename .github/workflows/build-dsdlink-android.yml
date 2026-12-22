@@ -93,6 +93,46 @@ jobs:
           fi
           flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --rust-output ./src/bridge_generated.rs
 
+      - name: Prepare ndk_compat for Android linker
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          set -e
+          NDK_COMPAT_DIR=""
+          for d in \
+            "$GITHUB_WORKSPACE/ndk_compat" \
+            "$GITHUB_WORKSPACE/libs/ndk_compat" \
+            "$GITHUB_WORKSPACE/target/ndk_compat" \
+            "/opt/ndk_compat"; do
+            if [ -f "$d/libndk_compat.a" ] || [ -f "$d/libndk_compat.so" ]; then
+              NDK_COMPAT_DIR="$d"
+              break
+            fi
+          done
+
+          if [ -z "$NDK_COMPAT_DIR" ] && [ -d "ndk_compat" ]; then
+            if [ -f "ndk_compat/Cargo.toml" ]; then
+              cargo ndk --platform 21 -t arm64-v8a -o "$RUNNER_TEMP/ndk_compat_out" build --release --manifest-path ndk_compat/Cargo.toml || true
+            elif [ -f "ndk_compat/CMakeLists.txt" ] || [ -f "ndk_compat/Android.mk" ]; then
+              mkdir -p "$RUNNER_TEMP/ndk_compat_build"
+              TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
+              [ -f "ndk_compat/compat.c" ] && "$TOOLCHAIN" -O2 -c ndk_compat/compat.c -o "$RUNNER_TEMP/ndk_compat_build/compat.o"
+              AR_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
+              [ -f "$RUNNER_TEMP/ndk_compat_build/compat.o" ] && "$AR_BIN" rcs "$RUNNER_TEMP/ndk_compat_build/libndk_compat.a" "$RUNNER_TEMP/ndk_compat_build/compat.o"
+            fi
+            FOUND_LIB=$(find "$RUNNER_TEMP" -maxdepth 4 \( -name "libndk_compat.a" -o -name "libndk_compat.so" \) 2>/dev/null | head -n 1 || true)
+            if [ -n "$FOUND_LIB" ]; then
+              NDK_COMPAT_DIR="$(dirname "$FOUND_LIB")"
+            fi
+          fi
+
+          if [ -n "$NDK_COMPAT_DIR" ]; then
+            echo "Using NDK_COMPAT_DIR=$NDK_COMPAT_DIR"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-L native=${NDK_COMPAT_DIR}" >> $GITHUB_ENV
+          else
+            echo "::warning::未找到 libndk_compat 库文件，若仍报 -lndk_compat 请检查仓库是否包含 ndk_compat"
+          fi
+
       - name: Build Rust Core (arm64-v8a)
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
@@ -100,8 +140,9 @@ jobs:
           VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
           VCPKG_INSTALLATION_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
           VCPKG_DEFAULT_TRIPLET: arm64-android
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: ${{ env.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }}
         run: |
-          cargo ndk -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
+          cargo ndk --platform 21 -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
 
       - name: Build Signed Release APK
         working-directory: flutter

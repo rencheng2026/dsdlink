@@ -21,13 +21,9 @@ jobs:
 
       - name: Brand Customization (DSD Link + Logo + Server)
         run: |
-          # 1. 修改应用显示名称为 DSD Link
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
-          # 2. 修改应用包名为 com.dingshidai.dsdlink（不改动底层 JNI 包路径避免报错）
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
-          # 3. 写入广州中继节点与公钥到编译期默认配置
           sed -i "s|rs-ny.rustdesk.com|${RENDEZVOUS_SERVER}|g" libs/hbb_common/src/config.rs || true
-          # 4. 下载鼎时代 Logo 替换安卓桌面图标
           curl -sL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
           for d in flutter/android/app/src/main/res/mipmap-*; do
             [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
@@ -77,16 +73,16 @@ jobs:
           echo "ANDROID_NDK_LATEST_VERSION=26.1.10909125" >> $GITHUB_ENV
 
       - name: Setup vcpkg
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
+          rm -rf "$RUNNER_TEMP/vcpkg"
           git clone --depth=1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
-          "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
+          cd "$RUNNER_TEMP/vcpkg"
+          ./bootstrap-vcpkg.sh -disableMetrics
+          ./vcpkg install libvpx libyuv opus aom --triplet=arm64-android
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
           echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
-          "$RUNNER_TEMP/vcpkg/vcpkg" install \
-            libvpx:arm64-android \
-            libyuv:arm64-android \
-            opus:arm64-android \
-            aom:arm64-android
 
       - name: Build Rust Core (arm64-v8a)
         env:

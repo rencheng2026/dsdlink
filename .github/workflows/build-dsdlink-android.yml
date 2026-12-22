@@ -159,6 +159,28 @@ jobs:
         run: |
           cargo ndk --platform 21 -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
 
+      - name: Fix Native Lib Names & Bundle libc++_shared.so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          set -e
+          DST="flutter/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$DST"
+          if [ -f "$DST/liblibrustdesk.so" ]; then
+            mv -f "$DST/liblibrustdesk.so" "$DST/librustdesk.so"
+          fi
+          if [ ! -f "$DST/libc++_shared.so" ]; then
+            CPP_SO=$(find "$ANDROID_NDK_HOME" -path "*/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)
+            if [ -z "$CPP_SO" ]; then
+              echo "::error::未在 NDK 中找到 libc++_shared.so"
+              exit 1
+            fi
+            cp -f "$CPP_SO" "$DST/libc++_shared.so"
+          fi
+          ls -lh "$DST/"
+          test -f "$DST/librustdesk.so"
+          test -f "$DST/libc++_shared.so"
+
       - name: Save Cargo Cache (Immediate)
         if: steps.cache-cargo.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -244,6 +266,28 @@ jobs:
           NDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/26.1.10909125"
           echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Ensure Native Lib Names & libc++_shared.so
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+        run: |
+          set -e
+          DST="flutter/android/app/src/main/jniLibs/arm64-v8a"
+          mkdir -p "$DST"
+          if [ -f "$DST/liblibrustdesk.so" ]; then
+            mv -f "$DST/liblibrustdesk.so" "$DST/librustdesk.so"
+          fi
+          if [ ! -f "$DST/libc++_shared.so" ]; then
+            CPP_SO=$(find "$ANDROID_NDK_HOME" -path "*/aarch64-linux-android/libc++_shared.so" 2>/dev/null | head -n 1 || true)
+            if [ -z "$CPP_SO" ]; then
+              echo "::error::未在 NDK 中找到 libc++_shared.so"
+              exit 1
+            fi
+            cp -f "$CPP_SO" "$DST/libc++_shared.so"
+          fi
+          ls -lh "$DST/"
+          test -f "$DST/librustdesk.so"
+          test -f "$DST/libc++_shared.so"
 
       - name: Restore Gradle Cache
         id: cache-gradle
@@ -337,6 +381,7 @@ jobs:
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../DSDLink-Android.apk
           ls -lh ../DSDLink-Android.apk
+          python3 -c 'import zipfile, sys; z=zipfile.ZipFile("../DSDLink-Android.apk"); libs=sorted(n for n in z.namelist() if n.startswith("lib/")); print("\n".join(libs)); sys.exit(0 if ("lib/arm64-v8a/librustdesk.so" in libs and "lib/arm64-v8a/libc++_shared.so" in libs) else 1)'
 
       - name: Save Gradle Cache
         if: steps.cache-gradle.outputs.cache-hit != 'true'

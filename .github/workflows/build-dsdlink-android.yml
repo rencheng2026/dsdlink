@@ -87,6 +87,7 @@ jobs:
 
       - name: Generate Flutter Rust Bridge
         run: |
+          cd flutter && flutter pub get && cd ..
           if ! command -v flutter_rust_bridge_codegen >/dev/null 2>&1; then
             cargo install flutter_rust_bridge_codegen --version 1.80.1 --locked
           fi

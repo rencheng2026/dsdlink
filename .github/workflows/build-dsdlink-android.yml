@@ -10,21 +10,19 @@ env:
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY || 'uu77AKUDQkQzQsJg1FvcusDxv+jukBxU5l5aCWWznWk=' }}
 
 jobs:
-  build-android:
+  build-rust:
+    name: Build Rust Core & Bridge
     runs-on: ubuntu-22.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           submodules: recursive
 
-      - name: Brand Customization (DSD Link + Logo + Server + PubKey)
+      - name: Customize Server & PubKey (config.rs)
         run: |
           set -e
-          sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
-          sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
-
           python3 - << 'PY'
           import os, re
           path = "libs/hbb_common/src/config.rs"
@@ -50,19 +48,7 @@ jobs:
                   print(f"{i}: {line}")
           PY
 
-          curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
-            || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
-          for d in flutter/android/app/src/main/res/mipmap-*; do
-            [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
-          done
-
-      - name: Setup Java & Android NDK
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'zulu'
-          java-version: '17'
-
-      - name: Setup Flutter
+      - name: Setup Flutter (for bridge codegen)
         uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.24.5'
@@ -73,8 +59,16 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install --force cargo-ndk
 
-      - name: Cache Cargo, Gradle & vcpkg
-        uses: actions/cache@v6
+      - name: Restore vcpkg Cache
+        id: cache-vcpkg
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg
+          key: ${{ runner.os }}-vcpkg-arm64-cpu-features-v1
+
+      - name: Restore Cargo Cache
+        id: cache-cargo
+        uses: actions/cache/restore@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -82,17 +76,9 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/bin
             target
-            ~/.gradle/caches
-            ~/.gradle/wrapper
-          key: ${{ runner.os }}-dsdlink-${{ hashFiles('Cargo.lock', 'flutter/pubspec.lock') }}
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-dsdlink-
-
-      - name: Cache vcpkg (arm64-android + cpu-features)
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/vcpkg
-          key: ${{ runner.os }}-vcpkg-arm64-cpu-features-v1
+            ${{ runner.os }}-cargo-arm64-
 
       - name: Install Build Dependencies & NDK
         run: |
@@ -123,6 +109,14 @@ jobs:
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
           echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
 
+      - name: Save vcpkg Cache (Immediate)
+        if: steps.cache-vcpkg.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg
+          key: ${{ runner.os }}-vcpkg-arm64-cpu-features-v1
+
       - name: Generate Flutter Rust Bridge
         run: |
           cd flutter && flutter pub get && cd ..
@@ -143,9 +137,8 @@ jobs:
             2>/dev/null \( -name "libndk_compat.a" -o -name "libndk_compat.so" \) | head -n 1 || true)
 
           if [ -z "$FOUND_LIB" ]; then
-            echo "::error::未找到 libndk_compat.a / .so！诊断目录如下："
+            echo "::error::未找到 libndk_compat.a / .so！"
             ls -la "$VCPKG_ROOT/installed/arm64-android/lib" || true
-            find "$VCPKG_ROOT/buildtrees/cpu-features" -maxdepth 4 2>/dev/null | head -n 40 || true
             exit 1
           fi
 
@@ -166,6 +159,169 @@ jobs:
         run: |
           cargo ndk --platform 21 -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
 
+      - name: Save Cargo Cache (Immediate)
+        if: steps.cache-cargo.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            ~/.cargo/bin
+            target
+          key: ${{ runner.os }}-cargo-arm64-${{ hashFiles('Cargo.lock') }}
+
+      - name: Package & Upload Rust Outputs
+        run: |
+          set -e
+          ls -lh flutter/android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh flutter/lib/generated_bridge*
+          tar -czf rust-android-outputs.tar.gz flutter/android/app/src/main/jniLibs flutter/lib/generated_bridge*
+          ls -lh rust-android-outputs.tar.gz
+
+      - name: Upload rust-android-outputs
+        uses: actions/upload-artifact@v6
+        with:
+          name: rust-android-outputs
+          path: rust-android-outputs.tar.gz
+          retention-days: 3
+          if-no-files-found: error
+
+  build-apk:
+    name: Package & Sign APK
+    needs: build-rust
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
+
+      - name: Brand Customization (App Name + App ID + Logo)
+        run: |
+          set -e
+          sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
+          sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
+          curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
+            || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
+          for d in flutter/android/app/src/main/res/mipmap-*; do
+            [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
+          done
+
+      - name: Download Rust Outputs
+        uses: actions/download-artifact@v6
+        with:
+          name: rust-android-outputs
+          path: .
+
+      - name: Extract Rust Outputs
+        run: |
+          set -e
+          tar -xzf rust-android-outputs.tar.gz
+          rm -f rust-android-outputs.tar.gz
+          ls -lh flutter/android/app/src/main/jniLibs/arm64-v8a/
+          ls -lh flutter/lib/generated_bridge*
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'zulu'
+          java-version: '17'
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.24.5'
+          channel: 'stable'
+
+      - name: Ensure Android NDK 26.1
+        run: |
+          SDKMGR=$(find "${ANDROID_HOME:-/usr/local/lib/android/sdk}" -name sdkmanager 2>/dev/null | head -n 1)
+          yes | "$SDKMGR" --licenses || true
+          "$SDKMGR" "ndk;26.1.10909125"
+          NDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/26.1.10909125"
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
+
+      - name: Restore Gradle Cache
+        id: cache-gradle
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('flutter/pubspec.lock', 'flutter/android/**/*.gradle') }}
+          restore-keys: |
+            ${{ runner.os }}-gradle-
+
+      - name: Configure Release Signing
+        working-directory: flutter
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          KEYSTORE_PATH="$PWD/android/dsdlink-release.jks"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "使用 GitHub Secrets 中的固定签名密钥"
+            echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_PATH"
+            STORE_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            echo "未检测到签名 Secrets，自动生成临时 Release 签名密钥"
+            STORE_PASS="dsdlink2026"
+            KEY_ALIAS="dsdlink"
+            KEY_PASS="dsdlink2026"
+            rm -f "$KEYSTORE_PATH"
+            keytool -genkeypair \
+              -keystore "$KEYSTORE_PATH" \
+              -storetype JKS \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -alias "$KEY_ALIAS" \
+              -storepass "$STORE_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=DSD Link, OU=Dev, O=DingShiDai, L=Shenzhen, ST=Guangdong, C=CN"
+          fi
+
+          cat > android/key.properties << EOF
+          storePassword=${STORE_PASS}
+          keyPassword=${KEY_PASS}
+          keyAlias=${KEY_ALIAS}
+          storeFile=${KEYSTORE_PATH}
+          EOF
+
+          if ! grep -q 'DSDLink Release Signing Override' android/app/build.gradle; then
+            printf '\n' >> android/app/build.gradle
+            cat << 'EOF' >> android/app/build.gradle
+          // --- DSDLink Release Signing Override ---
+          def _dsdKeyPropsFile = rootProject.file('key.properties')
+          if (_dsdKeyPropsFile.exists()) {
+              def _dsdKeyProps = new java.util.Properties()
+              _dsdKeyPropsFile.withInputStream { _dsdKeyProps.load(it) }
+              android {
+                  signingConfigs {
+                      release {
+                          storeFile file(_dsdKeyProps.getProperty('storeFile'))
+                          storePassword _dsdKeyProps.getProperty('storePassword')
+                          keyAlias _dsdKeyProps.getProperty('keyAlias')
+                          keyPassword _dsdKeyProps.getProperty('keyPassword')
+                      }
+                  }
+                  buildTypes {
+                      release {
+                          signingConfig signingConfigs.release
+                      }
+                  }
+              }
+          }
+          EOF
+          fi
+
       - name: Build Signed Release APK
         working-directory: flutter
         env:
@@ -176,12 +332,21 @@ jobs:
           sed -i '/org\.gradle\.jvmargs/d' android/gradle.properties
           sed -i '/org\.gradle\.parallel/d' android/gradle.properties
           printf '\norg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\norg.gradle.parallel=false\n' >> android/gradle.properties
-          cat android/gradle.properties
 
           flutter pub get
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../DSDLink-Android.apk
           ls -lh ../DSDLink-Android.apk
+
+      - name: Save Gradle Cache
+        if: steps.cache-gradle.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ runner.os }}-gradle-${{ hashFiles('flutter/pubspec.lock', 'flutter/android/**/*.gradle') }}
 
       - name: Upload DSDLink-Android.apk
         uses: actions/upload-artifact@v6

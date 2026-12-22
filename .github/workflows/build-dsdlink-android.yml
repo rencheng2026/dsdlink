@@ -15,22 +15,49 @@ jobs:
     timeout-minutes: 90
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           submodules: recursive
 
-      - name: Brand Customization (DSD Link + Logo + Server)
+      - name: Brand Customization (DSD Link + Logo + Server + PubKey)
         run: |
+          set -e
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
-          sed -i "s|rs-ny.rustdesk.com|${RENDEZVOUS_SERVER}|g" libs/hbb_common/src/config.rs || true
-          curl -sL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
+
+          python3 - << 'PY'
+          import os, re
+          path = "libs/hbb_common/src/config.rs"
+          server = os.environ["RENDEZVOUS_SERVER"]
+          pubkey = os.environ["RS_PUB_KEY"]
+          if not os.path.isfile(path):
+              raise SystemExit(f"Missing {path}")
+          with open(path, "r", encoding="utf-8") as f:
+              text = f.read()
+          text = text.replace("rs-ny.rustdesk.com", server)
+          new_text, n = re.subn(
+              r'(pub const RS_PUB_KEY:\s*&str\s*=\s*")[^"]*(";)',
+              lambda m: f"{m.group(1)}{pubkey}{m.group(2)}",
+              text,
+              count=1,
+          )
+          if n == 0 and 'option_env!("RS_PUB_KEY")' not in text:
+              print("::warning::未在 config.rs 中匹配到 RS_PUB_KEY 硬编码或 option_env，请人工确认")
+          with open(path, "w", encoding="utf-8") as f:
+              f.write(new_text)
+          for i, line in enumerate(new_text.splitlines(), 1):
+              if any(k in line for k in ("RENDEZVOUS_SERVERS", "RS_PUB_KEY", server)):
+                  print(f"{i}: {line}")
+          PY
+
+          curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
+            || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
           for d in flutter/android/app/src/main/res/mipmap-*; do
             [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
           done
 
       - name: Setup Java & Android NDK
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'zulu'
           java-version: '17'
@@ -46,8 +73,8 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install --force cargo-ndk
 
-      - name: Cache Cargo & Gradle
-        uses: actions/cache@v4
+      - name: Cache Cargo, Gradle & vcpkg
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -61,6 +88,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-dsdlink-
 
+      - name: Cache vcpkg (arm64-android + cpu-features)
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/vcpkg
+          key: ${{ runner.os }}-vcpkg-arm64-cpu-features-v1
+
       - name: Install Build Dependencies & NDK
         run: |
           sudo apt-get update
@@ -69,21 +102,26 @@ jobs:
           yes | "$SDKMGR" --licenses || true
           "$SDKMGR" "ndk;26.1.10909125"
           NDK_PATH="${ANDROID_HOME:-/usr/local/lib/android/sdk}/ndk/26.1.10909125"
-          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> $GITHUB_ENV
-          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> $GITHUB_ENV
-          echo "ANDROID_NDK_LATEST_VERSION=26.1.10909125" >> $GITHUB_ENV
+          echo "ANDROID_NDK_HOME=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=${NDK_PATH}" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_LATEST_VERSION=26.1.10909125" >> "$GITHUB_ENV"
 
       - name: Setup vcpkg
         env:
           ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
         run: |
-          rm -rf "$RUNNER_TEMP/vcpkg"
-          git clone --depth=1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
-          cd "$RUNNER_TEMP/vcpkg"
-          ./bootstrap-vcpkg.sh -disableMetrics
-          ./vcpkg install libvpx libyuv opus aom --triplet=arm64-android
-          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
-          echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
+          set -e
+          if [ ! -x "$RUNNER_TEMP/vcpkg/vcpkg" ]; then
+            rm -rf "$RUNNER_TEMP/vcpkg"
+            git clone --depth=1 https://github.com/microsoft/vcpkg.git "$RUNNER_TEMP/vcpkg"
+            cd "$RUNNER_TEMP/vcpkg"
+            ./bootstrap-vcpkg.sh -disableMetrics
+          else
+            cd "$RUNNER_TEMP/vcpkg"
+          fi
+          ./vcpkg install libvpx libyuv opus aom cpu-features --triplet=arm64-android
+          echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
+          echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> "$GITHUB_ENV"
 
       - name: Generate Flutter Rust Bridge
         run: |
@@ -93,45 +131,27 @@ jobs:
           fi
           flutter_rust_bridge_codegen --rust-input ./src/flutter_ffi.rs --dart-output ./flutter/lib/generated_bridge.dart --rust-output ./src/bridge_generated.rs
 
-      - name: Prepare ndk_compat for Android linker
+      - name: Verify ndk_compat for Android linker
         env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_HOME }}
+          VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
         run: |
           set -e
-          NDK_COMPAT_DIR=""
-          for d in \
+          FOUND_LIB=$(find \
+            "$VCPKG_ROOT/installed/arm64-android" \
             "$GITHUB_WORKSPACE/ndk_compat" \
             "$GITHUB_WORKSPACE/libs/ndk_compat" \
-            "$GITHUB_WORKSPACE/target/ndk_compat" \
-            "/opt/ndk_compat"; do
-            if [ -f "$d/libndk_compat.a" ] || [ -f "$d/libndk_compat.so" ]; then
-              NDK_COMPAT_DIR="$d"
-              break
-            fi
-          done
+            2>/dev/null \( -name "libndk_compat.a" -o -name "libndk_compat.so" \) | head -n 1 || true)
 
-          if [ -z "$NDK_COMPAT_DIR" ] && [ -d "ndk_compat" ]; then
-            if [ -f "ndk_compat/Cargo.toml" ]; then
-              cargo ndk --platform 21 -t arm64-v8a -o "$RUNNER_TEMP/ndk_compat_out" build --release --manifest-path ndk_compat/Cargo.toml || true
-            elif [ -f "ndk_compat/CMakeLists.txt" ] || [ -f "ndk_compat/Android.mk" ]; then
-              mkdir -p "$RUNNER_TEMP/ndk_compat_build"
-              TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android21-clang"
-              [ -f "ndk_compat/compat.c" ] && "$TOOLCHAIN" -O2 -c ndk_compat/compat.c -o "$RUNNER_TEMP/ndk_compat_build/compat.o"
-              AR_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
-              [ -f "$RUNNER_TEMP/ndk_compat_build/compat.o" ] && "$AR_BIN" rcs "$RUNNER_TEMP/ndk_compat_build/libndk_compat.a" "$RUNNER_TEMP/ndk_compat_build/compat.o"
-            fi
-            FOUND_LIB=$(find "$RUNNER_TEMP" -maxdepth 4 \( -name "libndk_compat.a" -o -name "libndk_compat.so" \) 2>/dev/null | head -n 1 || true)
-            if [ -n "$FOUND_LIB" ]; then
-              NDK_COMPAT_DIR="$(dirname "$FOUND_LIB")"
-            fi
+          if [ -z "$FOUND_LIB" ]; then
+            echo "::error::未找到 libndk_compat.a / .so！诊断目录如下："
+            ls -la "$VCPKG_ROOT/installed/arm64-android/lib" || true
+            find "$VCPKG_ROOT/buildtrees/cpu-features" -maxdepth 4 2>/dev/null | head -n 40 || true
+            exit 1
           fi
 
-          if [ -n "$NDK_COMPAT_DIR" ]; then
-            echo "Using NDK_COMPAT_DIR=$NDK_COMPAT_DIR"
-            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-L native=${NDK_COMPAT_DIR}" >> $GITHUB_ENV
-          else
-            echo "::warning::未找到 libndk_compat 库文件，若仍报 -lndk_compat 请检查仓库是否包含 ndk_compat"
-          fi
+          NDK_COMPAT_DIR="$(dirname "$FOUND_LIB")"
+          echo "Found ndk_compat library: $FOUND_LIB"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS=-L native=${NDK_COMPAT_DIR}" >> "$GITHUB_ENV"
 
       - name: Build Rust Core (arm64-v8a)
         env:
@@ -140,6 +160,8 @@ jobs:
           VCPKG_ROOT: ${{ env.VCPKG_ROOT }}
           VCPKG_INSTALLATION_ROOT: ${{ env.VCPKG_INSTALLATION_ROOT }}
           VCPKG_DEFAULT_TRIPLET: arm64-android
+          RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ env.RS_PUB_KEY }}
           CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS: ${{ env.CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS }}
         run: |
           cargo ndk --platform 21 -t arm64-v8a -o flutter/android/app/src/main/jniLibs build --release --features flutter
@@ -147,12 +169,15 @@ jobs:
       - name: Build Signed Release APK
         working-directory: flutter
         run: |
+          set -e
           flutter pub get
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../DSDLink-Android.apk
+          ls -lh ../DSDLink-Android.apk
 
       - name: Upload DSDLink-Android.apk
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: DSDLink-Android
           path: DSDLink-Android.apk
+          if-no-files-found: error

@@ -82,7 +82,11 @@ jobs:
           "$RUNNER_TEMP/vcpkg/bootstrap-vcpkg.sh" -disableMetrics
           echo "VCPKG_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
           echo "VCPKG_INSTALLATION_ROOT=$RUNNER_TEMP/vcpkg" >> $GITHUB_ENV
-          "$RUNNER_TEMP/vcpkg/vcpkg" install libyuv:arm64-android || true
+          "$RUNNER_TEMP/vcpkg/vcpkg" install \
+            libvpx:arm64-android \
+            libyuv:arm64-android \
+            opus:arm64-android \
+            aom:arm64-android
 
       - name: Build Rust Core (arm64-v8a)
         env:

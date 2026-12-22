@@ -168,8 +168,16 @@ jobs:
 
       - name: Build Signed Release APK
         working-directory: flutter
+        env:
+          GRADLE_OPTS: "-Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dorg.gradle.parallel=false"
         run: |
           set -e
+          touch android/gradle.properties
+          sed -i '/org\.gradle\.jvmargs/d' android/gradle.properties
+          sed -i '/org\.gradle\.parallel/d' android/gradle.properties
+          printf '\norg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8\norg.gradle.parallel=false\n' >> android/gradle.properties
+          cat android/gradle.properties
+
           flutter pub get
           flutter build apk --release --target-platform android-arm64
           cp build/app/outputs/flutter-apk/app-release.apk ../DSDLink-Android.apk

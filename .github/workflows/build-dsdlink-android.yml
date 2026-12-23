@@ -230,7 +230,19 @@ jobs:
             [ -f "$d/ic_launcher_round.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher_round.png"
           done
 
-      - name: Inject Plan A (WebView Workbench + JS Bridge + Auto Relay)
+      - name: Download Rust Outputs
+        uses: actions/download-artifact@v6
+        with:
+          name: rust-android-outputs
+          path: .
+
+      - name: Extract Rust Outputs
+        run: |
+          set -e
+          tar -xzf rust-android-outputs.tar.gz
+          rm -f rust-android-outputs.tar.gz
+
+      - name: Inject Plan A (WebView Workbench + Verified Native Bridge)
         env:
           MOBILE_WORKBENCH_URL: ${{ env.MOBILE_WORKBENCH_URL }}
           RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
@@ -240,8 +252,41 @@ jobs:
           python3 - << 'PY'
           import os, re, textwrap
 
-          # 1. 添加 webview_flutter 依赖
+          bridge_path = "flutter/lib/generated_bridge.dart"
+          server_page_path = "flutter/lib/mobile/pages/server_page.dart"
+          server_model_path = "flutter/lib/models/server_model.dart"
           pubspec_path = "flutter/pubspec.yaml"
+          home_path = "flutter/lib/mobile/pages/home_page.dart"
+
+          for p in (bridge_path, server_page_path, pubspec_path, home_path):
+              if not os.path.isfile(p):
+                  raise SystemExit(f"Missing required file: {p}")
+
+          # 1. 检测真实 FFI 方法签名（零猜写）
+          with open(bridge_path, "r", encoding="utf-8") as f:
+              bridge_text = f.read()
+
+          for required_fn in ("mainGetMyId(", "mainGetConnectStatus(", "mainSetOption("):
+              if required_fn not in bridge_text:
+                  raise SystemExit(f"generated_bridge.dart 中未找到 {required_fn}")
+
+          if "mainSetPermanentPasswordWithResult(" in bridge_text:
+              pwd_mode = "with_result"
+              set_pwd_call = "final ok = await bind.mainSetPermanentPasswordWithResult(password: pwd);"
+          elif "mainSetPermanentPassword(" in bridge_text:
+              pwd_mode = "legacy_void"
+              set_pwd_call = "await bind.mainSetPermanentPassword(password: pwd);\n              final ok = true;"
+          else:
+              raise SystemExit("generated_bridge.dart 中未找到 mainSetPermanentPassword* 方法")
+
+          print(f"Detected password API mode: {pwd_mode}")
+          for sig in ("mainGetMyId", "mainGetConnectStatus", "mainSetPermanentPassword"):
+              for line in bridge_text.splitlines():
+                  if sig in line and ("Future" in line or "mainSet" in line or "mainGet" in line):
+                      print("  FFI:", line.strip())
+                      break
+
+          # 2. 添加 webview_flutter 依赖，并检测是否可用 Provider 包装 ServerPage
           with open(pubspec_path, "r", encoding="utf-8") as f:
               pub = f.read()
           if "webview_flutter:" not in pub:
@@ -254,18 +299,39 @@ jobs:
               with open(pubspec_path, "w", encoding="utf-8") as f:
                   f.write(pub)
 
-          # 2. 生成全屏 WebView + DSDLinkBridge 页面（含本机 ID 读取、设密码、被控权限入口）
+          use_provider = bool(re.search(r'^\s+provider:', pub, re.M)) and os.path.isfile(server_model_path)
+          print(f"Wrap ServerPage with ChangeNotifierProvider<ServerModel>.value: {use_provider}")
+
+          if use_provider:
+              extra_imports = (
+                  "import 'package:provider/provider.dart';\n"
+                  "import 'package:flutter_hbb/models/server_model.dart';"
+              )
+              server_page_widget = (
+                  "ChangeNotifierProvider<ServerModel>.value(\n"
+                  "        value: gFFI.serverModel,\n"
+                  "        child: ServerPage(),\n"
+                  "      )"
+              )
+          else:
+              extra_imports = "// provider unavailable; render ServerPage directly"
+              server_page_widget = "ServerPage()"
+
+          # 3. 生成全屏 WebView + 真实原生桥接页面（禁用随机假 ID）
           url = os.environ["MOBILE_WORKBENCH_URL"]
           server = os.environ["RENDEZVOUS_SERVER"]
           pubkey = os.environ["RS_PUB_KEY"]
 
-          dart_code = '''import 'dart:convert';
-          import 'dart:math';
+          dart_code = textwrap.dedent('''
+          import 'dart:async';
+          import 'dart:convert';
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
           import 'package:webview_flutter/webview_flutter.dart';
           import 'package:flutter_hbb/common.dart';
+          import 'package:flutter_hbb/mobile/pages/server_page.dart';
           import 'package:flutter_hbb/models/platform_model.dart';
+          __EXTRA_IMPORTS__
 
           class DsdWebViewHome extends StatefulWidget {
             const DsdWebViewHome({Key? key}) : super(key: key);
@@ -276,8 +342,11 @@ jobs:
 
           class _DsdWebViewHomeState extends State<DsdWebViewHome> {
             late final WebViewController _controller;
+            Timer? _pollTimer;
             bool _loading = true;
-            String _cachedId = '';
+            bool _pageReady = false;
+            bool _pushing = false;
+            String _lastPushedJson = '';
 
             @override
             void initState() {
@@ -305,22 +374,12 @@ jobs:
                           connect(context, id);
                         }
                       } else if (action == 'get_local_info') {
-                        await _pushLocalInfoToWeb();
+                        await _pushLocalInfoToWeb(forceFetch: true, forceEmit: true);
                       } else if (action == 'set_password') {
                         final pwd = (data['password'] ?? '').toString().trim();
-                        if (pwd.isEmpty) return;
-                        try {
-                          await bind.mainSetOption(key: 'password', value: pwd);
-                        } catch (e) {
-                          debugPrint('set_password error: $e');
-                        }
+                        await _handleSetPassword(pwd);
                       } else if (action == 'open_service_settings') {
-                        try {
-                          final dynamic b = bind;
-                          await b.mainEntercm(cm: '');
-                        } catch (e) {
-                          debugPrint('open_service_settings error: $e');
-                        }
+                        await _openNativeServerPage();
                       }
                     } catch (e) {
                       debugPrint('DSDLinkBridge error: $e');
@@ -330,40 +389,24 @@ jobs:
                 ..setNavigationDelegate(
                   NavigationDelegate(
                     onPageFinished: (_) async {
+                      _pageReady = true;
                       if (mounted) setState(() => _loading = false);
-                      await _pushLocalInfoToWeb();
+                      await _pushLocalInfoToWeb(forceFetch: true, forceEmit: true);
                     },
                   ),
                 )
                 ..loadRequest(Uri.parse('__DSD_URL__'));
+
+              _pollTimer = Timer.periodic(
+                const Duration(seconds: 3),
+                (_) => _pushLocalInfoToWeb(),
+              );
             }
 
-            Future<String> _resolveLocalId() async {
-              if (_cachedId.isNotEmpty) return _cachedId;
-              try {
-                final dynamic b = bind;
-                final id = (await b.mainGetMyId() ?? '').toString().trim();
-                if (RegExp(r'^\\d{6,12}$').hasMatch(id)) {
-                  _cachedId = id;
-                  return id;
-                }
-              } catch (_) {}
-              final rng = Random.secure();
-              final digits = List.generate(9, (_) => rng.nextInt(10)).join();
-              _cachedId = digits.startsWith('0') ? '1' + digits.substring(1) : digits;
-              return _cachedId;
-            }
-
-            Future<void> _pushLocalInfoToWeb() async {
-              try {
-                final id = await _resolveLocalId();
-                final payload = jsonEncode({'id': id, 'platform': 'Android'});
-                await _controller.runJavaScript(
-                  'window.dsdOnNativeInfo && window.dsdOnNativeInfo(' + payload + ');',
-                );
-              } catch (e) {
-                debugPrint('pushLocalInfo error: $e');
-              }
+            @override
+            void dispose() {
+              _pollTimer?.cancel();
+              super.dispose();
             }
 
             Future<void> _initRelayConfig() async {
@@ -376,8 +419,126 @@ jobs:
                   key: 'key',
                   value: '__DSD_PUBKEY__',
                 );
+                await gFFI.serverModel.fetchID();
               } catch (e) {
-                debugPrint('Init relay config error: $e');
+                debugPrint('DSDLinkBridge initRelayConfig error: $e');
+              }
+            }
+
+            Future<void> _handleSetPassword(String pwd) async {
+              if (pwd.isEmpty) {
+                await _emitPasswordResult(false, '密码不能为空');
+                return;
+              }
+              try {
+                __SET_PASSWORD_CALL__
+                if (ok) {
+                  await bind.mainSetOption(
+                    key: 'verification-method',
+                    value: 'use-both-passwords',
+                  );
+                  await _emitPasswordResult(true, '已写入固定连接密码');
+                } else {
+                  await _emitPasswordResult(false, '原生层拒绝了该密码（请检查长度或复杂度）');
+                }
+              } catch (e) {
+                debugPrint('DSDLinkBridge set_password error: $e');
+                await _emitPasswordResult(false, '设置密码失败: $e');
+              }
+              await _pushLocalInfoToWeb(forceFetch: false, forceEmit: true);
+            }
+
+            Future<void> _emitPasswordResult(bool ok, String message) async {
+              if (!mounted || !_pageReady) return;
+              final payload = jsonEncode({'ok': ok, 'message': message});
+              try {
+                await _controller.runJavaScript(
+                  'window.dsdOnPasswordResult && window.dsdOnPasswordResult(' + payload + ');',
+                );
+              } catch (e) {
+                debugPrint('DSDLinkBridge emitPasswordResult error: $e');
+              }
+            }
+
+            Future<void> _openNativeServerPage() async {
+              if (!mounted) return;
+              try {
+                await Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => Scaffold(
+                      appBar: AppBar(
+                        title: const Text('被控权限与服务设置'),
+                      ),
+                      body: __SERVER_PAGE_WIDGET__,
+                    ),
+                  ),
+                );
+              } catch (e) {
+                debugPrint('DSDLinkBridge open_service_settings error: $e');
+              } finally {
+                await _pushLocalInfoToWeb(forceFetch: true, forceEmit: true);
+              }
+            }
+
+            Future<void> _pushLocalInfoToWeb({
+              bool forceFetch = false,
+              bool forceEmit = false,
+            }) async {
+              if (!mounted || !_pageReady || _pushing) return;
+              _pushing = true;
+              String realId = '';
+              bool serviceRunning = false;
+              int connectStatus = -1;
+              String err = '';
+              try {
+                if (forceFetch) {
+                  try {
+                    await gFFI.serverModel.fetchID();
+                  } catch (e) {
+                    debugPrint('DSDLinkBridge fetchID error: $e');
+                  }
+                }
+                final rawId = (await bind.mainGetMyId()).trim();
+                if (RegExp(r'^\\d{6,12}$').hasMatch(rawId)) {
+                  realId = rawId;
+                } else {
+                  err = rawId.isEmpty ? '尚未从原生层/中继拿到真实ID，请先点「被控权限」开启服务' : '无效ID: ' + rawId;
+                }
+
+                try {
+                  serviceRunning = gFFI.serverModel.isStart;
+                } catch (_) {}
+
+                try {
+                  final statusRaw = await bind.mainGetConnectStatus();
+                  final decoded = jsonDecode(statusRaw);
+                  if (decoded is Map && decoded['status_num'] != null) {
+                    connectStatus = int.tryParse(decoded['status_num'].toString()) ?? -1;
+                  }
+                } catch (e) {
+                  debugPrint('DSDLinkBridge connectStatus error: $e');
+                }
+
+                final payload = jsonEncode({
+                  'id': realId,
+                  'real': realId.isNotEmpty,
+                  'platform': 'Android',
+                  'serviceRunning': serviceRunning,
+                  'connectStatus': connectStatus,
+                  'server': '__DSD_SERVER__',
+                  'error': err,
+                });
+
+                if (forceEmit || payload != _lastPushedJson) {
+                  _lastPushedJson = payload;
+                  await _controller.runJavaScript(
+                    'window.dsdOnNativeInfo && window.dsdOnNativeInfo(' + payload + ');',
+                  );
+                }
+              } catch (e) {
+                debugPrint('DSDLinkBridge pushLocalInfo error: $e');
+              } finally {
+                _pushing = false;
               }
             }
 
@@ -406,41 +567,37 @@ jobs:
               );
             }
           }
-          '''.replace('__DSD_URL__', url).replace('__DSD_SERVER__', server).replace('__DSD_PUBKEY__', pubkey)
+          ''').lstrip('\n')
+
+          dart_code = (
+              dart_code
+              .replace('__EXTRA_IMPORTS__', extra_imports)
+              .replace('__DSD_URL__', url)
+              .replace('__DSD_SERVER__', server)
+              .replace('__DSD_PUBKEY__', pubkey)
+              .replace('__SET_PASSWORD_CALL__', set_pwd_call)
+              .replace('__SERVER_PAGE_WIDGET__', server_page_widget)
+          )
+
+          if '__' in re.findall(r'__[A-Z_]+__', dart_code):
+              raise SystemExit("存在未替换的模板占位符")
 
           with open("flutter/lib/mobile/pages/dsd_webview_home.dart", "w", encoding="utf-8") as f:
-              f.write(textwrap.dedent(dart_code))
+              f.write(dart_code)
 
-          # 3. 接管 mobile/pages/home_page.dart 的 build 入口
-          home_path = "flutter/lib/mobile/pages/home_page.dart"
+          # 4. 接管 mobile/pages/home_page.dart 的 build 入口
           with open(home_path, "r", encoding="utf-8") as f:
               home = f.read()
           if "dsd_webview_home.dart" not in home:
               home = "import 'package:flutter_hbb/mobile/pages/dsd_webview_home.dart';\n" + home
-          home, count = re.subn(
-              r'(Widget build\(BuildContext context\)\s*\{)',
-              r'\1\n    return const DsdWebViewHome();',
-              home,
-              count=1,
-          )
-          if count == 0:
+          match = re.search(r'(Widget build\(BuildContext context\)\s*\{)', home)
+          if not match:
               raise SystemExit("未在 home_page.dart 中找到 build 方法")
+          home = home[:match.end()] + "\n    return const DsdWebViewHome();" + home[match.end():]
           with open(home_path, "w", encoding="utf-8") as f:
               f.write(home)
-          print("✅ Plan A WebView 壳与 DSDLinkBridge 注入完成")
+          print("✅ Plan A 注入完成（已禁用随机假 ID，已接入 ServerPage 与真实 FFI）")
           PY
-
-      - name: Download Rust Outputs
-        uses: actions/download-artifact@v6
-        with:
-          name: rust-android-outputs
-          path: .
-
-      - name: Extract Rust Outputs
-        run: |
-          set -e
-          tar -xzf rust-android-outputs.tar.gz
-          rm -f rust-android-outputs.tar.gz
 
       - name: Setup Java 17
         uses: actions/setup-java@v6

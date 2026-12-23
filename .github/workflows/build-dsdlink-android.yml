@@ -220,7 +220,6 @@ jobs:
           set -e
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
-          sed -i 's/RustDesk/DSD Link/g' flutter/lib/consts.dart || true
           curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
             || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
           for d in flutter/android/app/src/main/res/mipmap-*; do
@@ -235,7 +234,7 @@ jobs:
         run: |
           set -e
           python3 - << 'PY'
-          import os, re
+          import os, re, textwrap
 
           # 1. 添加 webview_flutter 依赖
           pubspec_path = "flutter/pubspec.yaml"
@@ -354,8 +353,6 @@ jobs:
             }}
           }}
           '''
-          # 去掉每行多余的公共缩进
-          import textwrap
           with open("flutter/lib/mobile/pages/dsd_webview_home.dart", "w", encoding="utf-8") as f:
               f.write(textwrap.dedent(dart_code))
 

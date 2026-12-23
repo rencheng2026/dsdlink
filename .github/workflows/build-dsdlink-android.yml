@@ -255,7 +255,50 @@ jobs:
           tar -xzf rust-android-outputs.tar.gz
           rm -f rust-android-outputs.tar.gz
 
-      - name: Inject Plan A (WebView Workbench + Verified Native Bridge)
+      - name: Inspect Floating Window Implementation (Read-Only)
+        run: |
+          set -e
+          python3 - << 'PY'
+          import os, re
+
+          targets = [
+              "libs/hbb_common/src/config.rs",
+              "flutter/lib/consts.dart",
+              "flutter/lib/models/server_model.dart",
+              "flutter/lib/mobile/pages/server_page.dart",
+              "flutter/lib/generated_bridge.dart",
+              "flutter/android/app/src/main/AndroidManifest.xml",
+          ]
+          for sub in ("kotlin", "java"):
+              base_dir = os.path.join("flutter/android/app/src/main", sub)
+              if os.path.isdir(base_dir):
+                  for root, dirs, files in os.walk(base_dir):
+                      for fn in sorted(files):
+                          if fn.endswith((".kt", ".java")):
+                              targets.append(os.path.join(root, fn))
+
+          pat = re.compile(
+              r"disable-floating-window|DISABLE_FLOATING|FloatingWindow|floatingWindow|"
+              r"floating_window|toggleFloating|setFloating|hideFloating|showFloating|"
+              r"startFloating|stopFloating|WindowManager|TYPE_APPLICATION_OVERLAY|"
+              r"MethodChannel|addView\(|removeView\(",
+              re.I,
+          )
+          for fp in targets:
+              if not os.path.isfile(fp):
+                  continue
+              lines = open(fp, "r", encoding="utf-8", errors="replace").read().splitlines()
+              hits = []
+              for i, ln in enumerate(lines, 1):
+                  if pat.search(ln):
+                      hits.append(f"  {i}: {ln[:220]}")
+              if hits:
+                  print(f"=== {fp} ({len(hits)} hits) ===")
+                  for h in hits[:40]:
+                      print(h)
+          PY
+
+      - name: Inject Plan A (WebView Workbench + Verified Native Bridge + set_floating)
         env:
           MOBILE_WORKBENCH_URL: ${{ env.MOBILE_WORKBENCH_URL }}
           RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
@@ -299,7 +342,7 @@ jobs:
                   break
 
           print(f"Detected password API mode: {pwd_mode}")
-          for sig in ("mainGetMyId", "mainGetConnectStatus", "mainSetPermanentPassword"):
+          for sig in ("mainGetMyId", "mainGetConnectStatus", "mainSetPermanentPassword", "mainSetOption"):
               for line in bridge_text.splitlines():
                   if sig in line and ("Future" in line or "mainSet" in line or "mainGet" in line):
                       print("  FFI:", line.strip())
@@ -339,7 +382,7 @@ jobs:
           server = os.environ["RENDEZVOUS_SERVER"]
           pubkey = os.environ["RS_PUB_KEY"]
 
-          dart_code = textwrap.dedent('''
+          dart_code = textwrap.dedent("""
           import 'dart:async';
           import 'dart:convert';
           import 'package:flutter/material.dart';
@@ -363,6 +406,7 @@ jobs:
             bool _loading = true;
             bool _pageReady = false;
             bool _pushing = false;
+            bool? _desiredShowFloating;
             String _lastPushedJson = '';
 
             @override
@@ -395,6 +439,13 @@ jobs:
                       } else if (action == 'set_password') {
                         final pwd = (data['password'] ?? '').toString().trim();
                         await _handleSetPassword(pwd);
+                      } else if (action == 'set_floating') {
+                        final rawShow = data['show'];
+                        if (rawShow != null) {
+                          final s = rawShow.toString().toLowerCase();
+                          final show = !(rawShow == false || rawShow == 0 || s == '0' || s == 'false');
+                          await _handleSetFloating(show);
+                        }
                       } else if (action == 'open_service_settings') {
                         await _openNativeServerPage();
                       }
@@ -439,6 +490,20 @@ jobs:
                 await gFFI.serverModel.fetchID();
               } catch (e) {
                 debugPrint('DSDLinkBridge initRelayConfig error: $e');
+              }
+            }
+
+            Future<void> _handleSetFloating(bool show) async {
+              _desiredShowFloating = show;
+              final optVal = show ? 'N' : 'Y';
+              try {
+                await bind.mainSetOption(
+                  key: 'disable-floating-window',
+                  value: optVal,
+                );
+                debugPrint('DSDLinkBridge set_floating -> show=$show, disable-floating-window=$optVal');
+              } catch (e) {
+                debugPrint('DSDLinkBridge set_floating error: $e');
               }
             }
 
@@ -493,6 +558,9 @@ jobs:
               } catch (e) {
                 debugPrint('DSDLinkBridge open_service_settings error: $e');
               } finally {
+                if (_desiredShowFloating != null) {
+                  await _handleSetFloating(_desiredShowFloating!);
+                }
                 await _pushLocalInfoToWeb(forceFetch: true, forceEmit: true);
               }
             }
@@ -590,7 +658,7 @@ jobs:
               );
             }
           }
-          ''').lstrip('\n')
+          """).lstrip('\n')
 
           dart_code = (
               dart_code
@@ -603,8 +671,9 @@ jobs:
               .replace('__SERVER_PAGE_WIDGET__', server_page_widget)
           )
 
-          if '__' in re.findall(r'__[A-Z_]+__', dart_code):
-              raise SystemExit("存在未替换的模板占位符")
+          unreplaced = re.findall(r'__[A-Z_]+__', dart_code)
+          if unreplaced:
+              raise SystemExit(f"存在未替换的模板占位符: {unreplaced}")
 
           with open("flutter/lib/mobile/pages/dsd_webview_home.dart", "w", encoding="utf-8") as f:
               f.write(dart_code)
@@ -619,7 +688,7 @@ jobs:
           home = home[:match.end()] + "\n    return const DsdWebViewHome();" + home[match.end():]
           with open(home_path, "w", encoding="utf-8") as f:
               f.write(home)
-          print("✅ Plan A 注入完成")
+          print("✅ Plan A (with set_floating) 注入完成")
           PY
 
       - name: Setup Java 17

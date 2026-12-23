@@ -6,6 +6,7 @@ on:
 env:
   APP_NAME: "DSD Link"
   APP_ID: "com.dingshidai.dsdlink"
+  MOBILE_WORKBENCH_URL: "https://dsdlink.dingshidai.com/"
   RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER || 'dsdlink.dingshidai.com' }}
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY || 'uu77AKUDQkQzQsJg1FvcusDxv+jukBxU5l5aCWWznWk=' }}
 
@@ -43,9 +44,6 @@ jobs:
               print("::warning::未在 config.rs 中匹配到 RS_PUB_KEY 硬编码或 option_env，请人工确认")
           with open(path, "w", encoding="utf-8") as f:
               f.write(new_text)
-          for i, line in enumerate(new_text.splitlines(), 1):
-              if any(k in line for k in ("RENDEZVOUS_SERVERS", "RS_PUB_KEY", server)):
-                  print(f"{i}: {line}")
           PY
 
       - name: Setup Flutter (for bridge codegen)
@@ -177,7 +175,6 @@ jobs:
             fi
             cp -f "$CPP_SO" "$DST/libc++_shared.so"
           fi
-          ls -lh "$DST/"
           test -f "$DST/librustdesk.so"
           test -f "$DST/libc++_shared.so"
 
@@ -197,10 +194,7 @@ jobs:
       - name: Package & Upload Rust Outputs
         run: |
           set -e
-          ls -lh flutter/android/app/src/main/jniLibs/arm64-v8a/
-          ls -lh flutter/lib/generated_bridge*
           tar -czf rust-android-outputs.tar.gz flutter/android/app/src/main/jniLibs flutter/lib/generated_bridge*
-          ls -lh rust-android-outputs.tar.gz
 
       - name: Upload rust-android-outputs
         uses: actions/upload-artifact@v6
@@ -226,11 +220,163 @@ jobs:
           set -e
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
+          sed -i 's/RustDesk/DSD Link/g' flutter/lib/consts.dart || true
           curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
             || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
           for d in flutter/android/app/src/main/res/mipmap-*; do
             [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
           done
+
+      - name: Inject Plan A (WebView Workbench + JS Bridge + Auto Relay)
+        env:
+          MOBILE_WORKBENCH_URL: ${{ env.MOBILE_WORKBENCH_URL }}
+          RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
+          RS_PUB_KEY: ${{ env.RS_PUB_KEY }}
+        run: |
+          set -e
+          python3 - << 'PY'
+          import os, re
+
+          # 1. 添加 webview_flutter 依赖
+          pubspec_path = "flutter/pubspec.yaml"
+          with open(pubspec_path, "r", encoding="utf-8") as f:
+              pub = f.read()
+          if "webview_flutter:" not in pub:
+              pub = re.sub(
+                  r'(dependencies:\s*\n)',
+                  r'\1  webview_flutter: ^4.8.0\n',
+                  pub,
+                  count=1,
+              )
+              with open(pubspec_path, "w", encoding="utf-8") as f:
+                  f.write(pub)
+
+          # 2. 生成全屏 WebView + DSDLinkBridge 页面
+          url = os.environ["MOBILE_WORKBENCH_URL"]
+          server = os.environ["RENDEZVOUS_SERVER"]
+          pubkey = os.environ["RS_PUB_KEY"]
+
+          dart_code = f'''import 'dart:convert';
+          import 'package:flutter/material.dart';
+          import 'package:flutter/services.dart';
+          import 'package:webview_flutter/webview_flutter.dart';
+          import 'package:flutter_hbb/common.dart';
+          import 'package:flutter_hbb/models/platform_model.dart';
+
+          class DsdWebViewHome extends StatefulWidget {{
+            const DsdWebViewHome({{Key? key}}) : super(key: key);
+
+            @override
+            State<DsdWebViewHome> createState() => _DsdWebViewHomeState();
+          }}
+
+          class _DsdWebViewHomeState extends State<DsdWebViewHome> {{
+            late final WebViewController _controller;
+            bool _loading = true;
+
+            @override
+            void initState() {{
+              super.initState();
+              _initRelayConfig();
+              _controller = WebViewController()
+                ..setJavaScriptMode(JavaScriptMode.unrestricted)
+                ..setBackgroundColor(const Color(0xFF0B1120))
+                ..addJavaScriptChannel(
+                  'DSDLinkBridge',
+                  onMessageReceived: (JavaScriptMessage msg) async {{
+                    try {{
+                      final data = jsonDecode(msg.message);
+                      if (data is Map && data['action'] == 'connect') {{
+                        final id = (data['id'] ?? '').toString().trim();
+                        if (id.isEmpty) return;
+                        await SystemChrome.setPreferredOrientations([
+                          DeviceOrientation.landscapeLeft,
+                          DeviceOrientation.landscapeRight,
+                          DeviceOrientation.portraitUp,
+                        ]);
+                        if (mounted) {{
+                          connect(context, id);
+                        }}
+                      }}
+                    }} catch (e) {{
+                      debugPrint('DSDLinkBridge error: $e');
+                    }}
+                  }},
+                )
+                ..setNavigationDelegate(
+                  NavigationDelegate(
+                    onPageFinished: (_) {{
+                      if (mounted) setState(() => _loading = false);
+                    }},
+                  ),
+                )
+                ..loadRequest(Uri.parse('{url}'));
+            }}
+
+            Future<void> _initRelayConfig() async {{
+              try {{
+                await bind.mainSetOption(
+                  key: 'custom-rendezvous-server',
+                  value: '{server}',
+                );
+                await bind.mainSetOption(
+                  key: 'key',
+                  value: '{pubkey}',
+                );
+              }} catch (e) {{
+                debugPrint('Init relay config error: $e');
+              }}
+            }}
+
+            @override
+            Widget build(BuildContext context) {{
+              return PopScope(
+                canPop: false,
+                onPopInvokedWithResult: (didPop, _) async {{
+                  if (didPop) return;
+                  if (await _controller.canGoBack()) {{
+                    await _controller.goBack();
+                  }}
+                }},
+                child: Scaffold(
+                  backgroundColor: const Color(0xFF0B1120),
+                  body: SafeArea(
+                    child: Stack(
+                      children: [
+                        WebViewWidget(controller: _controller),
+                        if (_loading)
+                          const Center(child: CircularProgressIndicator()),
+                      ],
+                    ),
+                  ),
+                ),
+              );
+            }}
+          }}
+          '''
+          # 去掉每行多余的公共缩进
+          import textwrap
+          with open("flutter/lib/mobile/pages/dsd_webview_home.dart", "w", encoding="utf-8") as f:
+              f.write(textwrap.dedent(dart_code))
+
+          # 3. 接管 mobile/pages/home_page.dart 的 build 入口
+          home_path = "flutter/lib/mobile/pages/home_page.dart"
+          with open(home_path, "r", encoding="utf-8") as f:
+              home = f.read()
+          if "dsd_webview_home.dart" not in home:
+              home = "import 'package:flutter_hbb/mobile/pages/dsd_webview_home.dart';\n" + home
+          home, count = re.subn(
+              r'(Widget build\(BuildContext context\)\s*\{)',
+              r'\1\n    return const DsdWebViewHome();',
+              home,
+              count=1,
+          )
+          if count == 0:
+              raise SystemExit("未在 home_page.dart 中找到 build 方法")
+          with open(home_path, "w", encoding="utf-8") as f:
+              f.write(home)
+          print("✅ Plan A WebView 壳与 DSDLinkBridge 注入完成")
+          PY
 
       - name: Download Rust Outputs
         uses: actions/download-artifact@v6
@@ -243,8 +389,6 @@ jobs:
           set -e
           tar -xzf rust-android-outputs.tar.gz
           rm -f rust-android-outputs.tar.gz
-          ls -lh flutter/android/app/src/main/jniLibs/arm64-v8a/
-          ls -lh flutter/lib/generated_bridge*
 
       - name: Setup Java 17
         uses: actions/setup-java@v6
@@ -285,7 +429,6 @@ jobs:
             fi
             cp -f "$CPP_SO" "$DST/libc++_shared.so"
           fi
-          ls -lh "$DST/"
           test -f "$DST/librustdesk.so"
           test -f "$DST/libc++_shared.so"
 

@@ -6,7 +6,7 @@ on:
 env:
   APP_NAME: "DSD Link"
   APP_ID: "com.dingshidai.dsdlink"
-  MOBILE_WORKBENCH_URL: "https://dsdlink.dingshidai.com/"
+  MOBILE_WORKBENCH_URL: "https://dsdlink.dingshidai.com/m.html"
   RENDEZVOUS_SERVER: ${{ secrets.RENDEZVOUS_SERVER || 'dsdlink.dingshidai.com' }}
   RS_PUB_KEY: ${{ secrets.RS_PUB_KEY || 'uu77AKUDQkQzQsJg1FvcusDxv+jukBxU5l5aCWWznWk=' }}
 
@@ -222,8 +222,12 @@ jobs:
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
           curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
             || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
+          # 删除 Android 8+ 自适应矢量图标目录，强制所有机型使用 DSD Link 品牌图标
+          rm -rf flutter/android/app/src/main/res/mipmap-anydpi*
           for d in flutter/android/app/src/main/res/mipmap-*; do
-            [ -f "$d/ic_launcher.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
+            [ -d "$d" ] || continue
+            cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
+            [ -f "$d/ic_launcher_round.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher_round.png"
           done
 
       - name: Inject Plan A (WebView Workbench + JS Bridge + Auto Relay)

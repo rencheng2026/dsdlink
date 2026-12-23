@@ -215,20 +215,33 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Brand Customization (App Name + App ID + Logo)
+      - name: Brand Customization (App Name + App ID + Logo + Strings)
         run: |
           set -e
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
           sed -i 's/applicationId "[^"]*"/applicationId "com.dingshidai.dsdlink"/g' flutter/android/app/build.gradle
           curl -fsSL https://dsdlink.dingshidai.com/logo-sm.png -o /tmp/dsd_logo.png \
             || curl -fsSL https://dsdlink.dingshidai.com/logo.png -o /tmp/dsd_logo.png
-          # 删除 Android 8+ 自适应矢量图标目录，强制所有机型使用 DSD Link 品牌图标
+
           rm -rf flutter/android/app/src/main/res/mipmap-anydpi*
           for d in flutter/android/app/src/main/res/mipmap-*; do
             [ -d "$d" ] || continue
             cp -f /tmp/dsd_logo.png "$d/ic_launcher.png"
             [ -f "$d/ic_launcher_round.png" ] && cp -f /tmp/dsd_logo.png "$d/ic_launcher_round.png"
           done
+
+          find flutter/android/app/src/main/res -type f \( -iname "*float*" -o -iname "*bubble*" -o -iname "*stat*" -o -iname "*notif*" \) -iname "*.png" \
+            -exec cp -f /tmp/dsd_logo.png {} \;
+
+          python3 - << 'PY'
+          import glob, re
+          for p in glob.glob("flutter/android/app/src/main/res/**/strings*.xml", recursive=True):
+              txt = open(p, encoding="utf-8", errors="ignore").read()
+              new_txt = re.sub(r'(?<![A-Za-z0-9_.])RustDesk(?![A-Za-z0-9_.])', 'DSD Link', txt)
+              if new_txt != txt:
+                  open(p, "w", encoding="utf-8").write(new_txt)
+                  print("Updated strings:", p)
+          PY
 
       - name: Download Rust Outputs
         uses: actions/download-artifact@v6
@@ -262,7 +275,6 @@ jobs:
               if not os.path.isfile(p):
                   raise SystemExit(f"Missing required file: {p}")
 
-          # 1. 检测真实 FFI 方法签名（零猜写）
           with open(bridge_path, "r", encoding="utf-8") as f:
               bridge_text = f.read()
 
@@ -279,6 +291,13 @@ jobs:
           else:
               raise SystemExit("generated_bridge.dart 中未找到 mainSetPermanentPassword* 方法")
 
+          temp_pwd_expr = "''"
+          for cand in ("mainGetTemporaryPassword", "mainGetTempPassword", "mainGetPassword"):
+              if cand + "(" in bridge_text:
+                  temp_pwd_expr = f"(await bind.{cand}()).trim()"
+                  print(f"Detected temp password FFI: {cand}")
+                  break
+
           print(f"Detected password API mode: {pwd_mode}")
           for sig in ("mainGetMyId", "mainGetConnectStatus", "mainSetPermanentPassword"):
               for line in bridge_text.splitlines():
@@ -286,7 +305,6 @@ jobs:
                       print("  FFI:", line.strip())
                       break
 
-          # 2. 添加 webview_flutter 依赖，并检测是否可用 Provider 包装 ServerPage
           with open(pubspec_path, "r", encoding="utf-8") as f:
               pub = f.read()
           if "webview_flutter:" not in pub:
@@ -317,7 +335,6 @@ jobs:
               extra_imports = "// provider unavailable; render ServerPage directly"
               server_page_widget = "ServerPage()"
 
-          # 3. 生成全屏 WebView + 真实原生桥接页面（禁用随机假 ID）
           url = os.environ["MOBILE_WORKBENCH_URL"]
           server = os.environ["RENDEZVOUS_SERVER"]
           pubkey = os.environ["RS_PUB_KEY"]
@@ -489,6 +506,7 @@ jobs:
               String realId = '';
               bool serviceRunning = false;
               int connectStatus = -1;
+              String tempPassword = '';
               String err = '';
               try {
                 if (forceFetch) {
@@ -510,6 +528,10 @@ jobs:
                 } catch (_) {}
 
                 try {
+                  tempPassword = __TEMP_PWD_EXPR__;
+                } catch (_) {}
+
+                try {
                   final statusRaw = await bind.mainGetConnectStatus();
                   final decoded = jsonDecode(statusRaw);
                   if (decoded is Map && decoded['status_num'] != null) {
@@ -525,6 +547,7 @@ jobs:
                   'platform': 'Android',
                   'serviceRunning': serviceRunning,
                   'connectStatus': connectStatus,
+                  'password': tempPassword,
                   'server': '__DSD_SERVER__',
                   'error': err,
                 });
@@ -576,6 +599,7 @@ jobs:
               .replace('__DSD_SERVER__', server)
               .replace('__DSD_PUBKEY__', pubkey)
               .replace('__SET_PASSWORD_CALL__', set_pwd_call)
+              .replace('__TEMP_PWD_EXPR__', temp_pwd_expr)
               .replace('__SERVER_PAGE_WIDGET__', server_page_widget)
           )
 
@@ -585,7 +609,6 @@ jobs:
           with open("flutter/lib/mobile/pages/dsd_webview_home.dart", "w", encoding="utf-8") as f:
               f.write(dart_code)
 
-          # 4. 接管 mobile/pages/home_page.dart 的 build 入口
           with open(home_path, "r", encoding="utf-8") as f:
               home = f.read()
           if "dsd_webview_home.dart" not in home:
@@ -596,7 +619,7 @@ jobs:
           home = home[:match.end()] + "\n    return const DsdWebViewHome();" + home[match.end():]
           with open(home_path, "w", encoding="utf-8") as f:
               f.write(home)
-          print("✅ Plan A 注入完成（已禁用随机假 ID，已接入 ServerPage 与真实 FFI）")
+          print("✅ Plan A 注入完成")
           PY
 
       - name: Setup Java 17

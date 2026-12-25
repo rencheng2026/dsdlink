@@ -244,13 +244,15 @@ jobs:
                   open(p, "w", encoding="utf-8").write(new_txt)
                   print("Updated strings:", p)
 
-          # 2. 确保 AndroidManifest.xml 包含麦克风、音频设置、摄像头权限（供 WebView 智能小鼎语音/拍照使用）
+          # 2. 确保 AndroidManifest.xml 包含麦克风、音频设置、摄像头、存储与媒体读取权限
           manifest_path = "flutter/android/app/src/main/AndroidManifest.xml"
           mtxt = open(manifest_path, "r", encoding="utf-8").read()
           perms = [
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
               "android.permission.CAMERA",
+              "android.permission.READ_MEDIA_IMAGES",
+              "android.permission.READ_EXTERNAL_STORAGE",
           ]
           to_add = [f'    <uses-permission android:name="{perm}" />' for perm in perms if perm not in mtxt]
           if to_add:
@@ -527,23 +529,9 @@ jobs:
 
             Future<List<String>> _androidFilePicker(FileSelectorParams params) async {
               try {
-                final types = params.acceptTypes
-                    .map((t) => t.trim().toLowerCase())
-                    .where((t) => t.isNotEmpty)
-                    .toList();
-
-                FileType fileType = FileType.any;
-                if (types.isNotEmpty && types.every((t) => t.startsWith('image/'))) {
-                  fileType = FileType.image;
-                } else if (types.isNotEmpty && types.every((t) => t.startsWith('video/'))) {
-                  fileType = FileType.video;
-                } else if (types.isNotEmpty && types.every((t) => t.startsWith('audio/'))) {
-                  fileType = FileType.audio;
-                }
-
                 final allowMultiple = params.mode == FileSelectorMode.openMultiple;
                 final result = await FilePicker.platform.pickFiles(
-                  type: fileType,
+                  type: FileType.any,
                   allowMultiple: allowMultiple,
                 );
                 if (result == null) return [];
@@ -553,6 +541,11 @@ jobs:
                     .toList();
               } catch (e) {
                 debugPrint('DSDLink WebView file picker error: $e');
+                if (mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text('文件选择器启动失败: $e')),
+                  );
+                }
                 return [];
               }
             }

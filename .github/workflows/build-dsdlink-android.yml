@@ -270,7 +270,7 @@ jobs:
         run: |
           set -e
           python3 - << 'PY'
-          import glob, os, re
+          import glob, re
 
           candidates = glob.glob("flutter/android/app/src/main/**/MainActivity.kt", recursive=True)
           if not candidates:
@@ -281,8 +281,8 @@ jobs:
               print("SAF MethodChannel already injected")
               raise SystemExit(0)
 
-          # 注入 MethodChannel 处理 ACTION_OPEN_DOCUMENT（支持多选，不申请存储权限）
-          channel_block = """
+          # 1. 注入 MethodChannel 与 SAF 回调辅助方法（不重复定义 onActivityResult）
+          helper_block = """
           private var safResultCallback: io.flutter.plugin.common.MethodChannel.Result? = null
           private val SAF_REQ_CODE = 9527
 
@@ -309,8 +309,30 @@ jobs:
                       }
                   }
           }
+
+          private fun handleSafActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?): Boolean {
+              if (requestCode != SAF_REQ_CODE) return false
+              val cb = safResultCallback
+              safResultCallback = null
+              if (cb == null) return true
+              if (resultCode == android.app.Activity.RESULT_OK && data != null) {
+                  val uris = mutableListOf<String>()
+                  data.clipData?.let { clip ->
+                      for (i in 0 until clip.itemCount) {
+                          uris.add(clip.getItemAt(i).uri.toString())
+                      }
+                  } ?: data.data?.let { uri ->
+                      uris.add(uri.toString())
+                  }
+                  cb.success(uris)
+              } else {
+                  cb.success(emptyList<String>())
+              }
+              return true
+          }
           """
 
+          # 2. 挂载到 configureFlutterEngine
           if "override fun configureFlutterEngine(" in txt:
               txt = re.sub(
                   r'(override fun configureFlutterEngine\([^)]*\)\s*\{)',
@@ -326,36 +348,32 @@ jobs:
                   count=1,
               )
 
-          on_act_res = """
+          # 3. 复用已有的 onActivityResult，避免 Conflicting overloads
+          oar_pat = re.compile(
+              r'(override\s+fun\s+onActivityResult\s*\(\s*(\w+)\s*:\s*Int\s*,\s*(\w+)\s*:\s*Int\s*,\s*(\w+)\s*:\s*(?:android\.content\.)?Intent\?\s*\)\s*\{)',
+              re.M,
+          )
+          extra_oar = ""
+          if oar_pat.search(txt):
+              txt = oar_pat.sub(
+                  r'\1\n        if (handleSafActivityResult(\2, \3, \4)) return',
+                  txt,
+                  count=1,
+              )
+              print("Hooked into existing onActivityResult")
+          else:
+              extra_oar = """
           override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
-              if (requestCode == SAF_REQ_CODE) {
-                  val cb = safResultCallback
-                  safResultCallback = null
-                  if (cb == null) return
-                  if (resultCode == android.app.Activity.RESULT_OK && data != null) {
-                      val uris = mutableListOf<String>()
-                      data.clipData?.let { clip ->
-                          for (i in 0 until clip.itemCount) {
-                              uris.add(clip.getItemAt(i).uri.toString())
-                          }
-                      } ?: data.data?.let { uri ->
-                          uris.add(uri.toString())
-                      }
-                      cb.success(uris)
-                  } else {
-                      cb.success(emptyList<String>())
-                  }
-                  return
-              }
+              if (handleSafActivityResult(requestCode, resultCode, data)) return
               super.onActivityResult(requestCode, resultCode, data)
           }
           """
+              print("Added new onActivityResult")
 
-          # 在最后一个 } 之前插入 channel_block 与 on_act_res
           last_brace = txt.rfind("}")
           if last_brace == -1:
               raise SystemExit("MainActivity.kt 格式异常")
-          txt = txt[:last_brace] + channel_block + "\n" + on_act_res + "\n}\n"
+          txt = txt[:last_brace] + helper_block + extra_oar + "\n}\n"
           open(kt_path, "w", encoding="utf-8").write(txt)
           print("Injected SAF picker into", kt_path)
           PY

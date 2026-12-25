@@ -215,7 +215,7 @@ jobs:
         with:
           submodules: recursive
 
-      - name: Brand Customization (App Name + App ID + Logo + Strings)
+      - name: Brand Customization (App Name + App ID + Logo + Strings + Media Permissions)
         run: |
           set -e
           sed -i 's/android:label="[^"]*"/android:label="DSD Link"/g' flutter/android/app/src/main/AndroidManifest.xml
@@ -235,12 +235,35 @@ jobs:
 
           python3 - << 'PY'
           import glob, re
+
+          # 1. 替换 strings.xml 中的 RustDesk 字样
           for p in glob.glob("flutter/android/app/src/main/res/**/strings*.xml", recursive=True):
               txt = open(p, encoding="utf-8", errors="ignore").read()
               new_txt = re.sub(r'(?<![A-Za-z0-9_.])RustDesk(?![A-Za-z0-9_.])', 'DSD Link', txt)
               if new_txt != txt:
                   open(p, "w", encoding="utf-8").write(new_txt)
                   print("Updated strings:", p)
+
+          # 2. 确保 AndroidManifest.xml 包含麦克风、音频设置、摄像头权限（供 WebView 智能小鼎语音/拍照使用）
+          manifest_path = "flutter/android/app/src/main/AndroidManifest.xml"
+          mtxt = open(manifest_path, "r", encoding="utf-8").read()
+          perms = [
+              "android.permission.RECORD_AUDIO",
+              "android.permission.MODIFY_AUDIO_SETTINGS",
+              "android.permission.CAMERA",
+          ]
+          to_add = [f'    <uses-permission android:name="{perm}" />' for perm in perms if perm not in mtxt]
+          if to_add:
+              mtxt = re.sub(
+                  r'(<manifest[^>]*>\s*)',
+                  r'\1' + "\n".join(to_add) + "\n",
+                  mtxt,
+                  count=1,
+              )
+              open(manifest_path, "w", encoding="utf-8").write(mtxt)
+              print("Added permissions to AndroidManifest.xml:", perms)
+          else:
+              print("All required media permissions already present in AndroidManifest.xml")
           PY
 
       - name: Download Rust Outputs
@@ -298,7 +321,7 @@ jobs:
                       print(h)
           PY
 
-      - name: Inject Plan A (WebView Workbench + Verified Native Bridge + set_floating)
+      - name: Inject Plan A (WebView Workbench + Media Permissions + File Upload + Verified Native Bridge + set_floating)
         env:
           MOBILE_WORKBENCH_URL: ${{ env.MOBILE_WORKBENCH_URL }}
           RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
@@ -350,13 +373,22 @@ jobs:
 
           with open(pubspec_path, "r", encoding="utf-8") as f:
               pub = f.read()
-          if "webview_flutter:" not in pub:
-              pub = re.sub(
-                  r'(dependencies:\s*\n)',
-                  r'\1  webview_flutter: ^4.8.0\n',
-                  pub,
-                  count=1,
-              )
+          pub_changed = False
+          for dep_name, dep_ver in (
+              ("webview_flutter", "^4.8.0"),
+              ("webview_flutter_android", "^3.16.0"),
+              ("permission_handler", "^11.3.1"),
+              ("file_picker", "^8.1.2"),
+          ):
+              if not re.search(rf'^\s+{re.escape(dep_name)}:', pub, re.M):
+                  pub = re.sub(
+                      r'(dependencies:\s*\n)',
+                      rf'\1  {dep_name}: {dep_ver}\n',
+                      pub,
+                      count=1,
+                  )
+                  pub_changed = True
+          if pub_changed:
               with open(pubspec_path, "w", encoding="utf-8") as f:
                   f.write(pub)
 
@@ -385,9 +417,12 @@ jobs:
           dart_code = textwrap.dedent("""
           import 'dart:async';
           import 'dart:convert';
+          import 'package:file_picker/file_picker.dart';
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
+          import 'package:permission_handler/permission_handler.dart';
           import 'package:webview_flutter/webview_flutter.dart';
+          import 'package:webview_flutter_android/webview_flutter_android.dart';
           import 'package:flutter_hbb/common.dart';
           import 'package:flutter_hbb/mobile/pages/server_page.dart';
           import 'package:flutter_hbb/models/platform_model.dart';
@@ -413,7 +448,20 @@ jobs:
             void initState() {
               super.initState();
               _initRelayConfig();
-              _controller = WebViewController()
+              _controller = WebViewController(
+                onPermissionRequest: (WebViewPermissionRequest request) async {
+                  try {
+                    final statuses = await [
+                      Permission.microphone,
+                      Permission.camera,
+                    ].request();
+                    debugPrint('DSDLink WebView permission statuses: $statuses');
+                  } catch (e) {
+                    debugPrint('DSDLink WebView runtime permission error: $e');
+                  }
+                  await request.grant();
+                },
+              )
                 ..setJavaScriptMode(JavaScriptMode.unrestricted)
                 ..setBackgroundColor(const Color(0xFF0B1120))
                 ..addJavaScriptChannel(
@@ -462,13 +510,51 @@ jobs:
                       await _pushLocalInfoToWeb(forceFetch: true, forceEmit: true);
                     },
                   ),
-                )
-                ..loadRequest(Uri.parse('__DSD_URL__'));
+                );
+
+              if (_controller.platform is AndroidWebViewController) {
+                final androidController = _controller.platform as AndroidWebViewController;
+                androidController.setOnShowFileSelector(_androidFilePicker);
+              }
+
+              _controller.loadRequest(Uri.parse('__DSD_URL__'));
 
               _pollTimer = Timer.periodic(
                 const Duration(seconds: 3),
                 (_) => _pushLocalInfoToWeb(),
               );
+            }
+
+            Future<List<String>> _androidFilePicker(FileSelectorParams params) async {
+              try {
+                final types = params.acceptTypes
+                    .map((t) => t.trim().toLowerCase())
+                    .where((t) => t.isNotEmpty)
+                    .toList();
+
+                FileType fileType = FileType.any;
+                if (types.isNotEmpty && types.every((t) => t.startsWith('image/'))) {
+                  fileType = FileType.image;
+                } else if (types.isNotEmpty && types.every((t) => t.startsWith('video/'))) {
+                  fileType = FileType.video;
+                } else if (types.isNotEmpty && types.every((t) => t.startsWith('audio/'))) {
+                  fileType = FileType.audio;
+                }
+
+                final allowMultiple = params.mode == FileSelectorMode.openMultiple;
+                final result = await FilePicker.platform.pickFiles(
+                  type: fileType,
+                  allowMultiple: allowMultiple,
+                );
+                if (result == null) return [];
+                return result.files
+                    .where((f) => f.path != null && f.path!.isNotEmpty)
+                    .map((f) => Uri.file(f.path!).toString())
+                    .toList();
+              } catch (e) {
+                debugPrint('DSDLink WebView file picker error: $e');
+                return [];
+              }
             }
 
             @override
@@ -688,7 +774,7 @@ jobs:
           home = home[:match.end()] + "\n    return const DsdWebViewHome();" + home[match.end():]
           with open(home_path, "w", encoding="utf-8") as f:
               f.write(home)
-          print("✅ Plan A (with set_floating) 注入完成")
+          print("✅ Plan A (with WebView media permissions + file/doc picker + set_floating) 注入完成")
           PY
 
       - name: Setup Java 17

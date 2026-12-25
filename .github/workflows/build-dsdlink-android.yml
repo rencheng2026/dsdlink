@@ -244,17 +244,13 @@ jobs:
                   open(p, "w", encoding="utf-8").write(new_txt)
                   print("Updated strings:", p)
 
-          # 2. 确保 AndroidManifest.xml 包含麦克风、音频设置、摄像头、存储与媒体读取权限
+          # 2. 确保 AndroidManifest.xml 包含麦克风、音频设置、摄像头权限（SAF 选档无需存储权限）
           manifest_path = "flutter/android/app/src/main/AndroidManifest.xml"
           mtxt = open(manifest_path, "r", encoding="utf-8").read()
           perms = [
               "android.permission.RECORD_AUDIO",
               "android.permission.MODIFY_AUDIO_SETTINGS",
               "android.permission.CAMERA",
-              "android.permission.READ_MEDIA_IMAGES",
-              "android.permission.READ_MEDIA_VIDEO",
-              "android.permission.READ_MEDIA_AUDIO",
-              "android.permission.READ_EXTERNAL_STORAGE",
           ]
           to_add = [f'    <uses-permission android:name="{perm}" />' for perm in perms if perm not in mtxt]
           if to_add:
@@ -268,6 +264,100 @@ jobs:
               print("Added permissions to AndroidManifest.xml:", perms)
           else:
               print("All required media permissions already present in AndroidManifest.xml")
+          PY
+
+      - name: Inject Native SAF File Chooser (MainActivity)
+        run: |
+          set -e
+          python3 - << 'PY'
+          import glob, os, re
+
+          candidates = glob.glob("flutter/android/app/src/main/**/MainActivity.kt", recursive=True)
+          if not candidates:
+              raise SystemExit("未找到 MainActivity.kt，请确认原生入口文件")
+          kt_path = candidates[0]
+          txt = open(kt_path, "r", encoding="utf-8").read()
+          if "dsdlink/saf_picker" in txt:
+              print("SAF MethodChannel already injected")
+              raise SystemExit(0)
+
+          # 注入 MethodChannel 处理 ACTION_OPEN_DOCUMENT（支持多选，不申请存储权限）
+          channel_block = """
+          private var safResultCallback: io.flutter.plugin.common.MethodChannel.Result? = null
+          private val SAF_REQ_CODE = 9527
+
+          private fun setupSafChannel(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {
+              io.flutter.plugin.common.MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "dsdlink/saf_picker")
+                  .setMethodCallHandler { call, result ->
+                      if (call.method == "pickFiles") {
+                          val allowMultiple = call.argument<Boolean>("allowMultiple") ?: true
+                          safResultCallback?.error("CANCELLED", "New picker requested", null)
+                          safResultCallback = result
+                          val intent = android.content.Intent(android.content.Intent.ACTION_OPEN_DOCUMENT).apply {
+                              addCategory(android.content.Intent.CATEGORY_OPENABLE)
+                              type = "*/*"
+                              putExtra(android.content.Intent.EXTRA_ALLOW_MULTIPLE, allowMultiple)
+                          }
+                          try {
+                              startActivityForResult(intent, SAF_REQ_CODE)
+                          } catch (e: Exception) {
+                              safResultCallback = null
+                              result.error("LAUNCH_FAILED", e.message, null)
+                          }
+                      } else {
+                          result.notImplemented()
+                      }
+                  }
+          }
+          """
+
+          if "override fun configureFlutterEngine(" in txt:
+              txt = re.sub(
+                  r'(override fun configureFlutterEngine\([^)]*\)\s*\{)',
+                  r'\1\n        setupSafChannel(flutterEngine)',
+                  txt,
+                  count=1,
+              )
+          else:
+              txt = re.sub(
+                  r'(class MainActivity[^{]*\{)',
+                  r'\1\n    override fun configureFlutterEngine(flutterEngine: io.flutter.embedding.engine.FlutterEngine) {\n        super.configureFlutterEngine(flutterEngine)\n        setupSafChannel(flutterEngine)\n    }',
+                  txt,
+                  count=1,
+              )
+
+          on_act_res = """
+          override fun onActivityResult(requestCode: Int, resultCode: Int, data: android.content.Intent?) {
+              if (requestCode == SAF_REQ_CODE) {
+                  val cb = safResultCallback
+                  safResultCallback = null
+                  if (cb == null) return
+                  if (resultCode == android.app.Activity.RESULT_OK && data != null) {
+                      val uris = mutableListOf<String>()
+                      data.clipData?.let { clip ->
+                          for (i in 0 until clip.itemCount) {
+                              uris.add(clip.getItemAt(i).uri.toString())
+                          }
+                      } ?: data.data?.let { uri ->
+                          uris.add(uri.toString())
+                      }
+                      cb.success(uris)
+                  } else {
+                      cb.success(emptyList<String>())
+                  }
+                  return
+              }
+              super.onActivityResult(requestCode, resultCode, data)
+          }
+          """
+
+          # 在最后一个 } 之前插入 channel_block 与 on_act_res
+          last_brace = txt.rfind("}")
+          if last_brace == -1:
+              raise SystemExit("MainActivity.kt 格式异常")
+          txt = txt[:last_brace] + channel_block + "\n" + on_act_res + "\n}\n"
+          open(kt_path, "w", encoding="utf-8").write(txt)
+          print("Injected SAF picker into", kt_path)
           PY
 
       - name: Download Rust Outputs
@@ -325,7 +415,7 @@ jobs:
                       print(h)
           PY
 
-      - name: Inject Plan A (WebView Workbench + Media Permissions + File Upload + Verified Native Bridge + set_floating)
+      - name: Inject Plan A (WebView Workbench + Media Permissions + Native SAF File Upload + Verified Native Bridge + set_floating)
         env:
           MOBILE_WORKBENCH_URL: ${{ env.MOBILE_WORKBENCH_URL }}
           RENDEZVOUS_SERVER: ${{ env.RENDEZVOUS_SERVER }}
@@ -382,7 +472,6 @@ jobs:
               ("webview_flutter", "^4.8.0"),
               ("webview_flutter_android", "^3.16.0"),
               ("permission_handler", "^11.3.1"),
-              ("file_picker", "^8.1.2"),
           ):
               if not re.search(rf'^\s+{re.escape(dep_name)}:', pub, re.M):
                   pub = re.sub(
@@ -421,7 +510,6 @@ jobs:
           dart_code = textwrap.dedent("""
           import 'dart:async';
           import 'dart:convert';
-          import 'package:file_picker/file_picker.dart';
           import 'package:flutter/material.dart';
           import 'package:flutter/services.dart';
           import 'package:permission_handler/permission_handler.dart';
@@ -440,6 +528,7 @@ jobs:
           }
 
           class _DsdWebViewHomeState extends State<DsdWebViewHome> {
+            static const MethodChannel _safChannel = MethodChannel('dsdlink/saf_picker');
             late final WebViewController _controller;
             Timer? _pollTimer;
             bool _loading = true;
@@ -531,46 +620,17 @@ jobs:
 
             Future<List<String>> _androidFilePicker(FileSelectorParams params) async {
               try {
-                // 优先申请现代媒体权限，避免直接触发旧版 READ_EXTERNAL_STORAGE 拦截
-                try {
-                  await [
-                    Permission.photos,
-                    Permission.videos,
-                    Permission.audio,
-                  ].request();
-                } catch (_) {}
-
                 final allowMultiple = params.mode == FileSelectorMode.openMultiple;
-                final result = await FilePicker.platform.pickFiles(
-                  type: FileType.any,
-                  allowMultiple: allowMultiple,
+                final res = await _safChannel.invokeListMethod<String>(
+                  'pickFiles',
+                  {'allowMultiple': allowMultiple},
                 );
-                if (result == null) return [];
-                return result.files
-                    .where((f) => f.path != null && f.path!.isNotEmpty)
-                    .map((f) => Uri.file(f.path!).toString())
-                    .toList();
+                return res ?? [];
               } catch (e) {
-                debugPrint('DSDLink WebView file picker error: $e');
-                final msg = e.toString();
+                debugPrint('DSDLink WebView SAF file picker error: $e');
                 if (mounted) {
-                  final isStorageDenied = msg.contains('read_external_storage_denied');
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                        isStorageDenied
-                            ? '缺少存储/媒体权限，请在系统应用设置中允许 DSD Link 访问文件与媒体'
-                            : '文件选择器启动失败: $e',
-                      ),
-                      action: isStorageDenied
-                          ? SnackBarAction(
-                              label: '去设置',
-                              onPressed: () {
-                                openAppSettings();
-                              },
-                            )
-                          : null,
-                    ),
+                    SnackBar(content: Text('文件选择器启动失败: $e')),
                   );
                 }
                 return [];
@@ -794,7 +854,7 @@ jobs:
           home = home[:match.end()] + "\n    return const DsdWebViewHome();" + home[match.end():]
           with open(home_path, "w", encoding="utf-8") as f:
               f.write(home)
-          print("✅ Plan A (with WebView media permissions + file/doc picker + set_floating) 注入完成")
+          print("✅ Plan A (with WebView media permissions + Native SAF file upload + set_floating) 注入完成")
           PY
 
       - name: Setup Java 17
